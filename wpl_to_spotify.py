@@ -353,11 +353,9 @@ def classify_match(artist, title, track):
     """'ok' (add it), 'doubtful' (report for review, don't add) or 'none'."""
     if not track or not track.get("uri"):
         return "none"
-    artist_score, title_score, full_score = match_scores(artist, title, track)
+    artist_score, title_score, _ = match_scores(artist, title, track)
     if not real_artist(artist):
-        # Title alone is only convincing if it's long and practically identical
-        if title_score and full_score >= 0.95 and len(_norm(title).split()) >= 4:
-            return "ok"
+        # Many artists record the same title (mantras, covers), so a title alone is never proof
         return "doubtful" if title_score >= MATCH_THRESHOLD else "none"
     if title_score >= MATCH_THRESHOLD:
         return "ok" if artist_score >= MATCH_THRESHOLD else "doubtful"
@@ -398,6 +396,42 @@ def search_track(sp, artist, title):
     return {**(best or {"uri": None, "name": "", "artist": "", "artists": []}), "checked": time.time()}
 
 
+def file_key(src):
+    """Comparable form of a source path, or None if it doesn't identify one file."""
+    parts = [p for p in re.split(r"[\\/]+", (src or "").lower()) if p not in ("", ".", "..")]
+    return "/".join(parts) if len(parts) >= 2 else None  # a bare "01.mp3" could be from any folder
+
+
+def group_by_file(tracks):
+    """Groups entries of the same audio file, e.g. listed as both 'Aykana' and 'AYKANNA'.
+
+    Returns lists of entries in source order; within a list, entries with a real artist come first.
+    """
+    groups = {}
+    for i, t in enumerate(tracks):
+        groups.setdefault(file_key(t["src"]) or i, []).append(t)
+    return [sorted(g, key=lambda t: not real_artist(t["artist"])) for g in groups.values()]
+
+
+def cache_key(item):
+    return f"{item['artist'].lower()}|{item['title'].lower()}"
+
+
+def best_match(variants, cache):
+    """(verdict, entry, track) of the variant with the best cached search result."""
+    rank = {"ok": 2, "doubtful": 1, "none": 0}
+    best, best_key = ("none", variants[0], None), (0,)
+    for item in variants:
+        track = cache.get(cache_key(item))
+        verdict = classify_match(item["artist"], item["title"], track)
+        if verdict == "none":
+            continue
+        key = (rank[verdict], sum(match_scores(item["artist"], item["title"], track)))
+        if key > best_key:
+            best, best_key = (verdict, item, track), key
+    return best
+
+
 def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_log, args):
     """Imports one source playlist. Returns False if Spotify's rate limit was hit (caller should stop)."""
     wpl_filename = os.path.basename(source_file)
@@ -418,7 +452,11 @@ def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_
 
     existing_uris, existing_by_title = get_existing_tracks(sp, playlist_id)
     print(f"\n--- {mode_tag}Processing '{wpl_filename}' -> Spotify Playlist: '{target_name}' ---")
-    print(f"Found {len(tracks)} unique songs in source ({len(existing_uris)} already on Spotify).")
+    songs = group_by_file(tracks)
+    dupes = len(tracks) - len(songs)
+    print(f"Found {len(songs)} unique songs in source"
+          + (f" ({dupes} duplicate entries for the same file)" if dupes else "")
+          + f"; the Spotify playlist has {len(existing_uris)} tracks.")
 
     new_uris = []
     skipped = 0
@@ -430,48 +468,55 @@ def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_
     name_matched = 0
 
     def progress(done):
-        print(f"  Checked {done}/{len(tracks)} songs ({name_matched} already in playlist by name, "
+        print(f"  Checked {done}/{len(songs)} songs ({name_matched} already in playlist by name, "
               f"{cached_hits} from cache)...")
 
     done = 0
-    for idx, item in enumerate(tracks, start=1):
+    for idx, variants in enumerate(songs, start=1):
         if not args.dry_run and done and done % 25 == 0:
             progress(done)
         done = idx - 1
-        artist = item["artist"]
-        title = item["title"]
-        key = f"{artist.lower()}|{title.lower()}"
 
-        if already_in_playlist(artist, title, existing_by_title):
+        present = next((v for v in variants if already_in_playlist(v["artist"], v["title"], existing_by_title)), None)
+        if present:
             # Already in the playlist under the same artist/title: no search needed
             name_matched += 1
             skipped += 1
             if args.dry_run or args.verbose:
-                print(f"  [IN PLAYLIST] '{artist} - {title}'")
+                print(f"  [IN PLAYLIST] '{present['artist']} - {present['title']}'")
             done = idx
             continue
 
-        if key in args.search_cache and cache_usable(args.search_cache[key], artist, title):
-            track = args.search_cache[key]
-            cached_hits += 1
-        else:
-            # Keep enough budget to still upload what we've matched (2 searches max per song)
+        # Search one spelling after the other until one gives a good match
+        searched = False
+        for v in variants:
+            if best_match(variants, args.search_cache)[0] == "ok":
+                break
+            key = cache_key(v)
+            if key in args.search_cache and cache_usable(args.search_cache[key], v["artist"], v["title"]):
+                continue
+            # Keep enough budget to still upload what we've matched (2 searches max per spelling)
             reserve = 0 if args.dry_run else math.ceil((len(new_uris) + 1) / args.batch_size) + 1
             if args.limiter.remaining() < reserve + 2:
                 rate_limited = True
-                print(f"\n  !! Daily request budget ({args.daily_budget}) reached after {idx - 1}/{len(tracks)} songs. "
+                print(f"\n  !! Daily request budget ({args.daily_budget}) reached after {idx - 1}/{len(songs)} songs. "
                       "Stopping searches.")
                 break
             try:
-                track = search_track(sp, artist, title)
+                args.search_cache[key] = search_track(sp, v["artist"], v["title"])
             except RateLimited as e:
                 rate_limited = True
-                print(f"\n  !! Spotify: {e}. Stopped after {idx - 1}/{len(tracks)} songs.")
+                print(f"\n  !! Spotify: {e}. Stopped after {idx - 1}/{len(songs)} songs.")
                 break
-            args.search_cache[key] = track
+            searched = True
             save_search_cache(args.search_cache_path, args.search_cache)
+        if rate_limited:
+            break
+        if not searched:
+            cached_hits += 1
 
-        verdict = classify_match(artist, title, track)
+        verdict, item, track = best_match(variants, args.search_cache)
+        artist, title = item["artist"], item["title"]
         if verdict == "ok":
             uri = track["uri"]
             if uri in existing_uris or uri in new_uris:
