@@ -45,3 +45,7 @@ playlist, and only shows a preview unless you add `--apply`.
 ```bash
 ./remove_wrong_tracks.py -p "My Playlist" --csv tracks.csv --source playlist.wpl
 ```
+
+## License
+
+[MIT](LICENSE)

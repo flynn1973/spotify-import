@@ -3,6 +3,7 @@
 /*
 !/.gitignore
 !/README.md
+!/LICENSE
 !/requirements.txt
 !/wpl_to_spotify.py
 !/playlist_formats.py
