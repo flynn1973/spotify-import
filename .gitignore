@@ -1,0 +1,11 @@
+# Allowlist: everything is ignored unless listed here, so credentials, logs,
+# playlists and CSV reports are never committed by accident.
+/*
+!/.gitignore
+!/README.md
+!/requirements.txt
+!/wpl_to_spotify.py
+!/playlist_formats.py
+!/merge_playlists.py
+!/remove_wrong_tracks.py
+!/start_import.example.sh
