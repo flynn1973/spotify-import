@@ -36,6 +36,17 @@ Run any script with `--help` for all options.
 - The login token, search cache and request counter are stored in your home directory as
   `.wpl_to_spotify_*`.
 
+### Adding reviewed matches
+
+Put `x` in the `accept` column of a `review_matches_*.csv` for each match to add. If the suggested
+track is wrong, replace the link in `candidate_url` first. Only marked rows are added, and tracks
+already in the playlist are skipped.
+
+```bash
+./wpl_to_spotify.py --accept-csv review_matches_2027-01-01_12-00-00.csv --dry-run   # preview
+./wpl_to_spotify.py --accept-csv review_matches_2027-01-01_12-00-00.csv
+```
+
 ### Removing tracks
 
 `remove_wrong_tracks.py` removes the tracks listed in a CSV with the columns `rating`

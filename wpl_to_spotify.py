@@ -432,6 +432,86 @@ def best_match(variants, cache):
     return best
 
 
+def upload_tracks(sp, playlist_id, uris, args):
+    """Adds uris to the playlist in batches. Returns False if Spotify's rate limit was hit."""
+    total_batches = math.ceil(len(uris) / args.batch_size)
+    for batch_num, i in enumerate(range(0, len(uris), args.batch_size), start=1):
+        batch = uris[i : i + args.batch_size]
+        # POST /playlists/{id}/tracks was removed by Spotify in Feb 2026 -> use /playlists/{id}/items
+        try:
+            sp._post(f"playlists/{playlist_id}/items", payload={"uris": batch})
+        except RateLimited as e:
+            args.stopped_early = True
+            print(f"  !! {e} while adding. Nothing lost: re-run later, already-added songs are skipped.")
+            return False
+        print(f"  Uploaded batch {batch_num}/{total_batches} ({len(batch)} tracks)")
+        if batch_num < total_batches:
+            time.sleep(args.batch_delay)
+    return True
+
+
+_TRACK_LINK_RE = re.compile(
+    r"(?:https?://open\.spotify\.com/(?:intl-[\w-]+/)?track/|spotify:track:)([A-Za-z0-9]{22})(?:[/?#].*)?")
+_YES = {"x", "y", "yes", "j", "ja", "1", "true"}
+
+
+def read_accepted(csv_path, playlist=None):
+    """{target playlist: [(uri, label)]} for the rows marked in the 'accept' column of a review CSV."""
+    with open(csv_path, newline="", encoding="utf-8-sig") as f:
+        header = f.readline()
+        f.seek(0)
+        # Excel saves CSVs with semicolons in some languages
+        reader = csv.DictReader(f, delimiter=";" if header.count(";") > header.count(",") else ",")
+        rows = list(reader)
+        missing = {"accept", "candidate_url"} - set(reader.fieldnames or [])
+    if missing:
+        raise ValueError(f"{csv_path} has no column {' or '.join(sorted(missing))}. Mark the rows to add "
+                         "with 'x' in a column named 'accept'.")
+    accepted = {}
+    for n, row in enumerate(rows, start=1):
+        if (row["accept"] or "").strip().lower() not in _YES:
+            continue
+        link = _TRACK_LINK_RE.fullmatch((row["candidate_url"] or "").strip())
+        if not link:
+            raise ValueError(f"{csv_path}, row {n}: '{row['candidate_url']}' is not a Spotify track link")
+        target = playlist or (row.get("target_playlist") or "").strip()
+        if not target:
+            raise ValueError(f"{csv_path}, row {n}: no target_playlist; use --playlist")
+        label = f"{row.get('artist') or '?'} - {row.get('title') or '?'}"
+        accepted.setdefault(target, []).append(("spotify:track:" + link.group(1), label))
+    return accepted
+
+
+def add_accepted(sp, target_name, accepted, args):
+    """Adds approved (uri, label) pairs to a playlist. Returns False if the rate limit was hit."""
+    print(f"--- Approved matches -> Spotify Playlist: '{target_name}' ---")
+    playlist_id = get_playlist_id_by_name(sp, target_name, create_if_missing=not args.no_create, dry_run=False)
+    if not playlist_id:
+        print(f"Skipping: Playlist '{target_name}' not found.")
+        return True
+    existing_uris, by_title = get_existing_tracks(sp, playlist_id)
+    new_uris, skipped = [], 0
+    for uri, label in accepted:
+        if uri in existing_uris or uri in new_uris:
+            skipped += 1
+            print(f"  [IN PLAYLIST] '{label}'")
+            continue
+        # Ask Spotify for the name: the CSV's candidate columns are outdated if the link was replaced
+        track = sp.track(uri)
+        names = [a["name"] for a in track["artists"]]
+        found = f"{', '.join(names)} - {track['name']}"
+        if any(already_in_playlist(name, track["name"], by_title) for name in names):
+            skipped += 1
+            print(f"  [IN PLAYLIST] '{label}'  ==>  '{found}' (same artist and title)")
+            continue
+        new_uris.append(uri)
+        print(f"  [ADD] '{label}'  ==>  '{found}'")
+    if not upload_tracks(sp, playlist_id, new_uris, args):
+        return False
+    print(f"Result: Added {len(new_uris)} new | Skipped {skipped} already present")
+    return True
+
+
 def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_log, args):
     """Imports one source playlist. Returns False if Spotify's rate limit was hit (caller should stop)."""
     wpl_filename = os.path.basename(source_file)
@@ -536,6 +616,7 @@ def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_
                 "candidate_title": track["name"],
                 "candidate_url": track_url(track["uri"]),
                 "original_src": item["src"],
+                "accept": "",  # filled in by the user, see --accept-csv
             })
             if args.dry_run:
                 print(f"  [REVIEW] '{artist} - {title}'  =?=  '{track['artist']} - {track['name']}'")
@@ -563,18 +644,8 @@ def merge_playlist(sp, source_file, source_title, tracks, unmatched_log, review_
             f"Would skip {skipped} duplicates | To review {review_count} | Unmatched {file_unmatched_count}"
         )
     else:
-        for batch_num, i in enumerate(range(0, len(new_uris), args.batch_size), start=1):
-            batch = new_uris[i : i + args.batch_size]
-            # POST /playlists/{id}/tracks was removed by Spotify in Feb 2026 -> use /playlists/{id}/items
-            try:
-                sp._post(f"playlists/{playlist_id}/items", payload={"uris": batch})
-            except RateLimited as e:
-                args.stopped_early = True
-                print(f"  !! {e} while adding. Nothing lost: re-run later, already-added songs are skipped.")
-                return False
-            print(f"  Uploaded batch {batch_num}/{total_batches} ({len(batch)} tracks)")
-            if batch_num < total_batches:
-                time.sleep(args.batch_delay)
+        if not upload_tracks(sp, playlist_id, new_uris, args):
+            return False
         print(f"Result: Added {len(new_uris)} new | Skipped {skipped} already present "
               f"({name_matched} recognized by name, no search) | To review {review_count} (not added) | "
               f"Unmatched {file_unmatched_count}")
@@ -634,6 +705,7 @@ def parse_args():
     # Source & Playlist Options
     parser.add_argument(
         "source",
+        nargs="?",
         help="A playlist file or a folder of playlist files (" + " ".join(SUPPORTED_EXTENSIONS) + ").",
     )
     parser.add_argument(
@@ -647,6 +719,12 @@ def parse_args():
         metavar="NAME",
         help="Only import source playlists with this title (repeatable). "
              "Needed for files with many playlists, like an iTunes Library.xml.",
+    )
+    parser.add_argument(
+        "--accept-csv",
+        metavar="FILE",
+        help="Instead of importing, add the matches you approved in a review CSV: put 'x' in the "
+             "'accept' column. To use another track, replace the link in 'candidate_url'.",
     )
     parser.add_argument(
         "--music-root",
@@ -752,12 +830,89 @@ def parse_args():
 
     if not (1 <= args.batch_size <= 100):
         parser.error("--batch-size must be between 1 and 100.")
+    if bool(args.source) == bool(args.accept_csv):
+        parser.error("give either a source playlist or --accept-csv.")
 
     return args
 
 
+def connect(args):
+    """Checks the request budget, then returns a logged-in client (search-only for a dry run)."""
+    # Make spotipy's own messages (e.g. "Please navigate here: <url>") visible
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
+    logging.getLogger("spotipy").setLevel(logging.INFO)
+
+    args.limiter = SpotifyRateLimiter(
+        args.state_path, args.request_interval, args.daily_budget, args.max_wait,
+    )
+    try:
+        if args.limiter.state["locked_until"] > time.time():
+            args.limiter.check()  # raises with the cooldown end time
+        min_needed = min(15, args.daily_budget)  # login + playlist lookup + a few searches + upload
+        if args.limiter.remaining() < min_needed:
+            # time at which enough of the oldest requests have aged out of the 24h window
+            n_to_expire = min_needed - args.limiter.remaining()
+            until = args.limiter.state["requests"][n_to_expire - 1] + args.limiter.WINDOW
+            raise BudgetExhausted(until, f"only {args.limiter.remaining()} requests left in the daily budget")
+    except RateLimited as e:
+        print(f"Not contacting Spotify: {e}.", file=sys.stderr)
+        print("Re-run after that time (sending requests during a cooldown can extend it).", file=sys.stderr)
+        sys.exit(2)
+    print(f"Request budget: {args.limiter.remaining()}/{args.daily_budget} left in the last 24h "
+          f"(1 request every {args.request_interval:g}s).")
+
+    if args.dry_run:
+        sp = create_search_only_client(args.client_id, args.client_secret, args.limiter)
+        print("=== DRY RUN: no login needed, nothing on Spotify is modified ===")
+        print("Note: existing playlist contents aren't checked in a dry run.\n")
+    else:
+        sp = create_spotify_client(
+            args.client_id, args.client_secret, args.redirect_uri, args.limiter,
+            open_browser=not args.no_browser, cache_path=args.cache_path,
+        )
+        # Authenticate up front so a stuck login is obvious instead of looking like a hang mid-run
+        if not os.path.exists(args.cache_path):
+            if args.no_browser:
+                print("Spotify login required: open the URL below, approve, then paste the URL you land on "
+                      "(the page itself may fail to load - that's fine).")
+            else:
+                print(f"Spotify login required: waiting for browser callback on {args.redirect_uri} ...\n"
+                      "If no browser window opens, press Ctrl+C and re-run with --no-browser.")
+        user = sp.current_user()
+        print(f"Logged in to Spotify as: {user.get('display_name') or user['id']}\n")
+    return sp
+
+
+def run_accept_csv(args):
+    try:
+        accepted = read_accepted(args.accept_csv, args.playlist)
+    except (OSError, ValueError, csv.Error) as e:
+        sys.exit(f"Error: {e}")
+    if not accepted:
+        print("No rows are marked in the 'accept' column, nothing to add.")
+        return
+    if args.dry_run:
+        for target, tracks in accepted.items():
+            print(f"[DRY RUN] Approved for '{target}' (playlist contents not checked):")
+            for uri, label in tracks:
+                print(f"  '{label}'  ==>  {track_url(uri)}")
+        return
+    sp = connect(args)
+    try:
+        for target, tracks in accepted.items():
+            if not add_accepted(sp, target, tracks, args):
+                break
+    except spotipy.SpotifyException as e:
+        sys.exit(f"Error: {e}")
+    print(f"\nSpotify requests this run: {args.limiter.sent_this_run} | "
+          f"budget left (rolling 24h): {args.limiter.remaining()}/{args.daily_budget}")
+
+
 def main():
     args = parse_args()
+    if args.accept_csv:
+        run_accept_csv(args)
+        return
 
     if not os.path.exists(args.source):
         print(f"Error: Source path '{args.source}' does not exist.", file=sys.stderr)
@@ -815,48 +970,7 @@ def main():
         print("Note: neither mutagen nor ffprobe found, so tags aren't read "
               "(pip install mutagen, or install ffmpeg).")
 
-    # Make spotipy's own messages (e.g. "Please navigate here: <url>") visible
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
-    logging.getLogger("spotipy").setLevel(logging.INFO)
-
-    args.limiter = SpotifyRateLimiter(
-        args.state_path, args.request_interval, args.daily_budget, args.max_wait,
-    )
-    try:
-        if args.limiter.state["locked_until"] > time.time():
-            args.limiter.check()  # raises with the cooldown end time
-        min_needed = min(15, args.daily_budget)  # login + playlist lookup + a few searches + upload
-        if args.limiter.remaining() < min_needed:
-            # time at which enough of the oldest requests have aged out of the 24h window
-            n_to_expire = min_needed - args.limiter.remaining()
-            until = args.limiter.state["requests"][n_to_expire - 1] + args.limiter.WINDOW
-            raise BudgetExhausted(until, f"only {args.limiter.remaining()} requests left in the daily budget")
-    except RateLimited as e:
-        print(f"Not contacting Spotify: {e}.", file=sys.stderr)
-        print("Re-run after that time (sending requests during a cooldown can extend it).", file=sys.stderr)
-        sys.exit(2)
-    print(f"Request budget: {args.limiter.remaining()}/{args.daily_budget} left in the last 24h "
-          f"(1 request every {args.request_interval:g}s).")
-
-    if args.dry_run:
-        sp = create_search_only_client(args.client_id, args.client_secret, args.limiter)
-        print("=== DRY RUN: no login needed, nothing on Spotify is modified ===")
-        print("Note: existing playlist contents aren't checked in a dry run.\n")
-    else:
-        sp = create_spotify_client(
-            args.client_id, args.client_secret, args.redirect_uri, args.limiter,
-            open_browser=not args.no_browser, cache_path=args.cache_path,
-        )
-        # Authenticate up front so a stuck login is obvious instead of looking like a hang mid-run
-        if not os.path.exists(args.cache_path):
-            if args.no_browser:
-                print("Spotify login required: open the URL below, approve, then paste the URL you land on "
-                      "(the page itself may fail to load - that's fine).")
-            else:
-                print(f"Spotify login required: waiting for browser callback on {args.redirect_uri} ...\n"
-                      "If no browser window opens, press Ctrl+C and re-run with --no-browser.")
-        user = sp.current_user()
-        print(f"Logged in to Spotify as: {user.get('display_name') or user['id']}\n")
+    sp = connect(args)
 
     unmatched_log = []
     review_log = []
